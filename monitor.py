@@ -1,5 +1,6 @@
 """psutil로 현재 TCP 연결과 PC 전체 송수신량을 읽습니다."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 from time import monotonic
 import psutil
 from rules import judge
@@ -21,6 +22,7 @@ class Snapshot:
     sent: int
     received: int
     taken_at: float
+    observed_at: datetime = field(default_factory=datetime.now)
 
 
 def endpoint(address):
@@ -32,6 +34,7 @@ def snapshot():
     connections = psutil.net_connections(kind='tcp')
     counters = psutil.net_io_counters()
     taken_at = monotonic()
+    observed_at = datetime.now()
     if counters is None:
         raise RuntimeError('네트워크 사용량을 읽을 수 없습니다.')
     names, rows = {}, []
@@ -50,7 +53,7 @@ def snapshot():
                                endpoint(connection.laddr), endpoint(connection.raddr),
                                connection.status, verdict, reason))
     rows.sort(key=lambda row: (row.verdict != '주의', row.program.casefold(), row.remote))
-    return Snapshot(rows, counters.bytes_sent, counters.bytes_recv, taken_at)
+    return Snapshot(rows, counters.bytes_sent, counters.bytes_recv, taken_at, observed_at)
 
 
 def rates(previous, current):

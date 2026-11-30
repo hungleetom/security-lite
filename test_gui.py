@@ -1,4 +1,5 @@
 """실제 Tk 이벤트 루프를 사용하는 회귀 검증. Windows 데스크톱에서 실행합니다."""
+from datetime import datetime
 import threading
 import subprocess
 import sys
@@ -11,9 +12,10 @@ from main import App
 from monitor import Snapshot, Connection
 
 
-def sample(name='browser.exe', taken_at=1):
+def sample(name='browser.exe', taken_at=1, observed_at=None):
     return Snapshot([Connection(name, '127.0.0.1:50000', '127.0.0.1:8000',
-                               'ESTABLISHED', '정상', '내 PC 내부 통신')], 100, 200, taken_at)
+                               'ESTABLISHED', '정상', '내 PC 내부 통신')], 100, 200, taken_at,
+                    observed_at=observed_at or datetime(2026, 12, 1, 9, 30))
 
 
 class GuiTests(unittest.TestCase):
@@ -46,7 +48,7 @@ class GuiTests(unittest.TestCase):
         self.app.deiconify()
         self.app.geometry('820x430')
         self.app.update()
-        body = self.app.tree.master.master
+        body = self.app.tabs.master
         footer = body.grid_slaves(row=5, column=0)[0]
         self.assertTrue(footer.winfo_ismapped())
         self.assertLessEqual(footer.winfo_y() + footer.winfo_height(), body.winfo_height())
@@ -114,6 +116,77 @@ class GuiTests(unittest.TestCase):
         self.app.show(new)
         self.assertIn('송신  1.0 KB/s', self.app.traffic.get())
         self.assertIn('수신  2.0 KB/s', self.app.traffic.get())
+
+    def test_first_observed_time_survives_state_change_until_connection_disappears(self):
+        self.app.show(sample(observed_at=datetime(2026, 12, 1, 9, 30, 1)))
+        self.assertEqual(self.app.tree.set(self.app.tree.get_children()[0], 'observed'),
+                         '2026-12-01 09:30:01')
+
+        closing = sample('소유 프로그램 미상 (?)', taken_at=3,
+                         observed_at=datetime(2026, 12, 1, 9, 30, 3))
+        closing.rows[0].state = 'TIME_WAIT'
+        self.app.show(closing)
+        self.assertEqual(self.app.tree.set(self.app.tree.get_children()[0], 'observed'),
+                         '2026-12-01 09:30:01')
+
+        self.app.show(Snapshot([], 100, 200, 5, observed_at=datetime(2026, 12, 1, 9, 30, 5)))
+        self.assertFalse(self.app.tree.get_children())
+        self.app.show(sample(taken_at=7, observed_at=datetime(2026, 12, 1, 9, 30, 7)))
+        self.assertEqual(self.app.tree.set(self.app.tree.get_children()[0], 'observed'),
+                         '2026-12-01 09:30:07')
+
+    def test_clear_while_running_ignores_inflight_sample_and_keeps_speed_baseline(self):
+        stale_started, stale_release = threading.Event(), threading.Event()
+        self.addCleanup(stale_release.set)
+        first = sample(observed_at=datetime(2026, 12, 1, 9, 30, 1))
+        last = sample(taken_at=3, observed_at=datetime(2026, 12, 1, 9, 30, 3))
+        last.sent, last.received = 2148, 4296
+        fresh = sample('fresh.exe', taken_at=5, observed_at=datetime(2026, 12, 1, 9, 30, 5))
+        fresh.sent, fresh.received = last.sent + 4096, last.received + 2048
+
+        def stale():
+            stale_started.set()
+            stale_release.wait(3)
+            return sample('stale.exe', taken_at=4, observed_at=datetime(2026, 12, 1, 9, 30, 4))
+
+        samples = iter((lambda: first, stale, lambda: fresh))
+        with patch('main.snapshot', side_effect=lambda: next(samples)()):
+            self.app.toggle()
+            self.pump_until(lambda: self.app.latest is first)
+            self.app.show(last)
+            traffic = self.app.traffic.get()
+            self.pump_until(stale_started.is_set)
+            self.app.reset_button.invoke()
+            self.assertTrue(self.app.running)
+            self.assertFalse(self.app.tree.get_children())
+            self.assertIsNone(self.app.latest)
+            self.assertEqual(self.app.traffic.get(), traffic)
+
+            stale_release.set()
+            self.pump_until(lambda: not self.app.busy)
+            self.assertIsNone(self.app.latest)
+            self.assertFalse(self.app.tree.get_children())
+            self.pump_until(lambda: self.app.latest is fresh)
+
+        self.assertEqual(self.app.tree.set(self.app.tree.get_children()[0], 'observed'),
+                         '2026-12-01 09:30:05')
+        self.assertIn('송신  2.0 KB/s', self.app.traffic.get())
+        self.assertIn('수신  1.0 KB/s', self.app.traffic.get())
+
+    def test_clear_while_paused_removes_last_rows_without_resuming_collection(self):
+        with patch('main.snapshot', return_value=sample()) as capture:
+            self.app.toggle()
+            self.pump_until(lambda: self.app.latest is not None)
+            self.app.toggle()
+            self.assertTrue(self.app.tree.get_children())
+
+            self.app.reset_button.invoke()
+            self.app.update()
+            self.assertFalse(self.app.running)
+            self.assertFalse(self.app.tree.get_children())
+            self.assertIsNone(self.app.latest)
+            self.assertIsNone(self.app.collect_job)
+            capture.assert_called_once()
 
     def test_close_cancels_poll_and_collection_timers(self):
         with patch('main.snapshot', return_value=sample()):
